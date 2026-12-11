@@ -3,12 +3,12 @@ name: probe-sukisu-nova
 on:
   workflow_dispatch:
     inputs:
-      repo_url:
-        description: '待探测的 SukiSU-Nova 仓库地址'
+      base:
+        description: 'SukiSU-Nova 仓库 raw 前缀'
         required: false
-        default: 'https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git'
+        default: 'https://git.zako.shirkneko.top:20004/shirkneko/SukiSU'
       ref:
-        description: '要探测的分支'
+        description: '分支'
         required: false
         default: 'builtin'
 
@@ -16,25 +16,21 @@ jobs:
   probe:
     runs-on: ubuntu-24.04
     steps:
-      - name: DNS / TCP / TLS / git 逐层探测
+      - name: 拉取 setup.sh 与关键文件
         run: |
-          URL="${{ inputs.repo_url }}"
+          BASE="${{ inputs.base }}"
           REF="${{ inputs.ref }}"
-          HOST=$(echo "$URL" | sed -E 's#^https?://([^/:]+).*#\1#')
-          PORT=$(echo "$URL" | sed -E 's#^https?://[^/:]+:([0-9]+).*#\1#')
-          [ "$PORT" = "$URL" ] && PORT=443
-          echo "HOST=$HOST PORT=$PORT REF=$REF"
-          echo "== DNS"
-          getent hosts "$HOST" || echo "DNS 解析失败"
-          echo "== TCP"
-          timeout 10 bash -c "cat < /dev/null > /dev/tcp/$HOST/$PORT" 2>/dev/null && echo "TCP 通" || echo "TCP 不通"
-          echo "== HTTPS 响应头"
-          curl -sS -I --max-time 20 "https://$HOST:$PORT/" 2>&1 | head -5 || true
-          echo "== git ls-remote（前 10 行）"
-          timeout 60 git ls-remote "$URL" 2>&1 | head -10 || echo "ls-remote 失败"
-          echo "== 是否有 kernel 集成脚本"
-          BASE=$(echo "$URL" | sed -E 's#\.git$##')
-          for p in "kernel/setup.sh" "setup.sh" "kernel/Makefile"; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE/raw/branch/$REF/$p" 2>/dev/null || echo "000")
-            echo "  $p -> HTTP $code"
-          done
+          mkdir -p nova && cd nova
+          echo "== 下载 setup.sh"
+          curl -LSsf "$BASE/raw/branch/$REF/kernel/setup.sh" -o setup.sh && echo "setup.sh $(wc -c < setup.sh) 字节" || echo "setup.sh 拉取失败"
+          echo "---- setup.sh 关键行 ----"
+          grep -nE 'Kbuild|KSU_KERNEL_DIR|cmake|KERNEL_DIR|drivers/kernelsu|ln -s|cp -r|EXPECTED|kernelsu|MODULE_NAME' setup.sh | head -40 || true
+          echo
+          echo "== 下载 kernel/Kbuild"
+          curl -LSsf "$BASE/raw/branch/$REF/kernel/Kbuild" -o Kbuild && echo "Kbuild $(wc -c < Kbuild) 字节" || echo "Kbuild 拉取失败"
+          echo "---- Kbuild 里的签名与目录 ----"
+          grep -nE 'KSU_EXPECTED|KSU_KERNEL_DIR|ccflags-y|MODULE_NAME|obj-' Kbuild | head -30 || true
+          echo
+          echo "== 下载 apk_sign.c 的信任表"
+          curl -LSsf "$BASE/raw/branch/$REF/kernel/manager/apk_sign.c" -o apk_sign.c && echo "apk_sign.c $(wc -c < apk_sign.c) 字节" || echo "apk_sign.c 拉取失败"
+          grep -nE 'APK_SIGN_FLAG_TRUSTED|0x[0-9a-f]{3,4},' apk_sign.c | head -20 || true
