@@ -62,10 +62,27 @@ jobs:
 
       - name: 安装 Android SDK 组件
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install \
-            "platform-tools" "platforms;android-37" "build-tools;37.0.0" >/dev/null
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --list_installed | head -20
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
+          echo "SDK 根目录: $SDK"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            echo "未找到 sdkmanager，下载 commandline-tools"
+            mkdir -p "$SDK/cmdline-tools"
+            wget -q https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -O /tmp/clt.zip
+            unzip -q /tmp/clt.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+            SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          # 注意：Android 37 的包名带 minor（37.2），写 platforms;android-37 会 404
+          "$SDKM" --install "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;29.0.14206865" \
+            || "$SDKM" --install "platform-tools" "platforms;android-37.2" "build-tools;37.0.0"
+          "$SDKM" --list_installed | grep -E 'platforms;android-37|build-tools;37|ndk;29' || { echo "SDK 组件缺失"; exit 1; }
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+          } >> "$GITHUB_ENV"
 
       - name: 构建 manager
         env:
