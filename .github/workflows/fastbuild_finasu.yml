@@ -325,32 +325,39 @@ jobs:
           grep -q '2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458' "$KB" || { echo "签名覆盖失败: HASH 未生效（上游默认值可能已变）"; exit 1; }
           grep -q '^KSU_EXPECTED_SIZE := 0x2cc' "$KB" || { echo "签名覆盖失败: SIZE 未生效（期望 ^KSU_EXPECTED_SIZE := 0x2cc）"; exit 1; }
 
-          # === 追加第二信任槽：让内核同时信任"我们自建的管理器" ===
-          # CONFIG_KSU_DYNAMIC_MANAGER 生效时 apk_sign.c 用 { FINASU_TRUSTED… } + 预设行；
-          # FINASU_TRUSTED 会优先取 slot2，直接把 slot2 设成我们证书会挤掉官方 0x2cc
-          # → 改为在信任表里追加一行 TRUSTED，两个证书都保留
+          # === 追加第二信任槽：让内核同时信任「我们自建的管理器」 ===
+          # 指纹来自仓库 Secrets：MANAGER_SIGN_HASH(证书 DER 的 sha256，小写无冒号)
+          #                       MANAGER_SIGN_SIZE(证书 DER 字节数，0x321 或十进制)
+          # 未配置时整段跳过，内核只认 FinaSU 官方管理器
           AC=./common/drivers/kernelsu/manager/apk_sign.c
-          if [ -f "$AC" ]; then
-            python3 - "$AC" <<'PYINS'
-          import sys
+          MGR_HASH="${{ secrets.MANAGER_SIGN_HASH }}"
+          MGR_SIZE="${{ secrets.MANAGER_SIGN_SIZE }}"
+          if [ -z "$MGR_HASH" ]; then
+            echo "未配置 MANAGER_SIGN_HASH，跳过第二信任槽"
+          elif [ ! -f "$AC" ]; then
+            echo "未找到 apk_sign.c，跳过第二槽"
+          else
+            MANAGER_SIGN_SIZE="$MGR_SIZE" MANAGER_SIGN_HASH="$MGR_HASH" python3 - "$AC" <<'PYINS'
+          import os, sys
           p = sys.argv[1]
-          s = open(p, encoding='utf-8').read()
+          size = (os.environ.get("MANAGER_SIGN_SIZE") or "").strip()
+          size = str(int(size, 16)) if size.lower().startswith("0x") else (size or "0")
+          h = os.environ["MANAGER_SIGN_HASH"].strip().lower()
+          s = open(p, encoding="utf-8").read()
           marker = 'APK_SIGN_FLAG_TRUSTED, "FinaSU" },'
-          extra = '\n    { 0x369, "77969000a4789181b19bf0cdd5ef24b2ecf731e17082e439e4d1e75f1bad673d", APK_SIGN_FLAG_TRUSTED, "CustomManager" },'
-          if '77969000a478' in s:
-              print('already-present')
+          extra = '\n    { %s, "%s", APK_SIGN_FLAG_TRUSTED, "CustomManager" },' % (size, h)
+          if h in s:
+              print("already-present")
           elif marker in s:
               s = s.replace(marker, marker + extra, 1)
-              open(p, 'w', encoding='utf-8').write(s)
-              print('inserted')
+              open(p, "w", encoding="utf-8").write(s)
+              print("inserted size=%s hash=%s..." % (size, h[:16]))
           else:
-              print('marker-missing')
+              print("marker-missing")
           PYINS
             grep -n 'CustomManager' "$AC" || true
-            grep -q '77969000a478' "$AC" || { echo "追加信任槽失败"; exit 1; }
-            echo "双信任槽就位"
-          else
-            echo "未找到 apk_sign.c，跳过第二槽"
+            grep -q "$MGR_HASH" "$AC" || { echo "追加信任槽失败"; exit 1; }
+            echo "双信任槽就位 size=${MGR_SIZE:-?}"
           fi
 
           # 计算版本号（与 FinaSU 的 Kbuild 同算法：30000 + git rev-list --count）
