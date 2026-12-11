@@ -5,7 +5,7 @@ env:
   ANDROID_VERSION: 'android16'
   KERNEL_VERSION: '6.12'
   SUB_VERSION: '23'
-  KERNEL_NAME: 'android16-5-ga8f88ad96df3-ab13929693-4k'
+  KERNEL_NAME: 'android16-5-gb2a876903b49-ab14541642-4k'
   CCACHE_KEY: ccache-ecsv4-6.12.23
 
 on:
@@ -79,7 +79,7 @@ on:
         description: '是否开启内核级基带保护(阻止一切对非用户分区的写入，有效防止格机)'
         required: true
         type: boolean
-        default: 'true'
+        default: 'false'
       ccache_update:
         description: '更新ccache缓存(将本次编译生成的ccache缓存覆盖至仓库缓存，在更改编译配置、源码或需要刷新缓存时开启)'
         required: true
@@ -258,8 +258,22 @@ jobs:
           if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" || ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
             echo "正在配置BakaSU（由于SukiSU长期未维护无法正常编译，且BakaSU兼容sukisu管理器，故SukiSU源码仓库已重定向为bakasu）..."
             curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
-            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@cctv18"' >> ./common/arch/arm64/configs/gki_defconfig
+            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%"' >> ./common/arch/arm64/configs/gki_defconfig
             cd ./KernelSU
+            # === 把 BakaSU 受信签名换成本 fork 的 kpm.jks 证书（内置，不依赖动态管理器）===
+            sed -i "s/^#define EXPECTED_SIZE_BAKASU 0x[0-9a-fA-F]*/#define EXPECTED_SIZE_BAKASU 0x369/" kernel/manager/manager_sign.h
+            sed -i "s/^#define EXPECTED_HASH_BAKASU .*/#define EXPECTED_HASH_BAKASU \"77969000a4789181b19bf0cdd5ef24b2ecf731e17082e439e4d1e75f1bad673d\"/" kernel/manager/manager_sign.h
+            # === 把 KOWX712 槽位换成官方 BakaSU 的签名（多管理器支持下多认一个官方 APK）===
+            sed -i "s/^#define EXPECTED_SIZE_KOWX712 0x[0-9a-fA-F]*/#define EXPECTED_SIZE_KOWX712 0x377/" kernel/manager/manager_sign.h
+            sed -i "s/^#define EXPECTED_HASH_KOWX712 .*/#define EXPECTED_HASH_KOWX712 \"d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64\"/" kernel/manager/manager_sign.h
+            grep -nE "EXPECTED_(SIZE|HASH)_(BAKASU|KOWX712|OFFICIAL)" kernel/manager/manager_sign.h
+            grep -n BAKASU kernel/manager/manager_sign.h
+            # === 断言：签名槽必须真的换成我们的证书，否则构建直接失败（上游改宏名/默认值时静默失败过）===
+            grep -q '^#define EXPECTED_SIZE_BAKASU 0x369' kernel/manager/manager_sign.h || { echo "签名槽覆盖失败: EXPECTED_SIZE_BAKASU 不是 0x369"; exit 1; }
+            grep -q '77969000a4789181b19bf0cdd5ef24b2ecf731e17082e439e4d1e75f1bad673d' kernel/manager/manager_sign.h || { echo "签名槽覆盖失败: 未找到我们的证书 hash"; exit 1; }
+            grep -q '^#define EXPECTED_SIZE_KOWX712 0x377' kernel/manager/manager_sign.h || { echo "签名槽覆盖失败: EXPECTED_SIZE_KOWX712 不是 0x377"; exit 1; }
+            # 让 git 忽略这处本地修改，避免 KSU 版本号带上 -dirty 后缀
+            git update-index --assume-unchanged kernel/manager/manager_sign.h || true
             # 生成自定义版本号（基于提交计数）, 失败时使用 114514
             KSU_VERSION=$(expr $(git rev-list --count main) + 30700 2>/dev/null || echo 114514)
             # 存储版本号到 GitHub 环境变量
@@ -292,6 +306,27 @@ jobs:
             echo "已选择无内置KernelSU模式，跳过KernelSU配置..."
           fi
 
+      - name: 补齐 SUSFS 2.4.0 缺失的 Kconfig 项
+        run: |
+          KC=""
+          for f in kernel_workspace/KernelSU/kernel/Kconfig kernel_workspace/KernelSU/Kconfig; do
+            [ -f "$f" ] && KC="$f" && break
+          done
+          if [ -z "$KC" ]; then echo "!! 找不到 KernelSU 的 Kconfig"; exit 1; fi
+          echo "Kconfig: $KC"
+          if grep -q 'KSU_SUSFS_PRIORITY_UID_FILTER' "$KC"; then
+            echo "已存在，跳过"
+          else
+            printf '\nconfig KSU_SUSFS_PRIORITY_UID_FILTER\n    bool "Enable priority uid filter for getpriority and ioprio syscalls"\n    depends on KSU_SUSFS\n    default y\n    help\n        - Filter getpriority, setpriority, ioprio_get and ioprio_set by app package names.\n        - Package names are resolved to uids inside the kernel and refreshed periodically.\n' >> "$KC"
+            echo "已追加 KSU_SUSFS_PRIORITY_UID_FILTER 配置块"
+          fi
+          grep -n 'KSU_SUSFS_PRIORITY_UID_FILTER' "$KC" | head -2
+          # 若不隐藏这处改动，KernelSU 的 git describe 会带 -dirty，版本串会显示 dirty
+          if [ -d kernel_workspace/KernelSU/.git ]; then
+            ( cd kernel_workspace/KernelSU && git update-index --assume-unchanged kernel/Kconfig 2>/dev/null || true )
+            echo "已对 KernelSU/kernel/Kconfig 设置 assume-unchanged"
+          fi
+
       - name: 应用 KernelSU & SUSFS 补丁
         if: inputs.susfs_enable
         run: |
@@ -299,11 +334,25 @@ jobs:
           if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
             echo "正在添加susfs补丁..."
             git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
+            echo "SUSFS 版本: $( grep -m1 SUSFS_VERSION susfs4ksu/kernel_patches/include/linux/susfs.h || true )"
             cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ./common/
             cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
             cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
             cd ./common
-            patch -p1 -F 3 < 50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
+          # 裁剪 SUSFS 补丁：只保留 security/selinux/avc.c（提供 avc_log_spoofing），
+          # 剔除 hooks.c / selinuxfs.c / ss/services.c —— 那三个会接管 KSU 的
+          python3 - <<'PYTRIM'
+          import re, glob
+          src = glob.glob("50_add_susfs_in_gki-*.patch")[0]
+          blocks = re.split(r'(?m)^(?=diff --git )', open(src).read())
+          # 2.4.0 新增 security/selinux/status.c（伪造 status 页），与 KSU 的 selinux_hide 重复，一并裁掉
+          DROP = ("security/selinux/hooks.c", "security/selinux/selinuxfs.c",
+                  "security/selinux/ss/services.c", "security/selinux/status.c")  # AVC_KEEP
+          kept = [b for b in blocks if not any(d in b.split(chr(10))[0] for d in DROP)]
+          open("50_trimmed.patch", "w").write("".join(kept))
+          print(f"-- SUSFS trimmed: {len(kept)-1}/{len(blocks)-1} blocks kept")
+          PYTRIM
+          patch -p1 -F 3 < 50_trimmed.patch || true
             cd ..
           else
             echo "已选择无内置KernelSU模式，跳过susfs配置..."
@@ -315,6 +364,103 @@ jobs:
             patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch || true
           fi
           
+      - name: 应用 KSU attr 时序均衡补丁
+        run: |
+          echo "在 my_setprocattr 为换行路径补等价开销（PR#3877 思路）…"
+          if [ -d kernel_workspace/KernelSU ]; then
+          cd kernel_workspace/KernelSU
+          # 上游若已自带等价实现（memcpy "u:r:" 前缀技巧），直接跳过，避免重复打补丁导致编译冲突
+          if grep -q 'memcpy(str, "u:r:", 4)' kernel/feature/selinux_hide.c; then
+          echo "上游 selinux_hide.c 已包含等价时序处理，跳过本地补丁"
+          else
+          wget -q https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/ksu_attr_timing.patch
+          if patch -p1 -N -F 3 < ksu_attr_timing.patch; then
+          echo "时序均衡补丁应用成功"
+          else
+          echo "!! 时序均衡补丁应用失败（上游可能已改动），本次构建不含该补丁"
+          fi
+          fi
+          git update-index --assume-unchanged kernel/feature/selinux_hide.c || true
+          else
+          echo "未检测到 KernelSU 目录，跳过"
+          fi
+
+      - name: 挂载前缀隐藏（hide_mount_prefix 能力）
+        if: inputs.susfs_enable
+        run: |
+          echo "在 /proc/self/{mounts,mountinfo,mountstats} 输出层按前缀过滤挂载（仅非 root）…"
+          cd kernel_workspace/common
+          F=fs/proc_namespace.c
+          [ -f "$F" ] || { echo "缺少 $F，跳过"; exit 0; }
+          python3 - "$F" <<'PYPFX'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+
+          MARK = '[hide-mount-prefix]'
+          CALL = (
+              "\t/* [hide-mount-prefix] 按前缀隐藏挂载（仅非 root；表为空时零开销） */\n"
+              "\tif (susfs_mount_prefix_should_hide(mnt))\n"
+              "\t\treturn 0;\n"
+          )
+          FUNCS = [
+              'static int susfs_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)',
+              'static int show_mountinfo(struct seq_file *m, struct vfsmount *mnt)',
+              'static int susfs_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)',
+              'static int show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)',
+              'static int susfs_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)',
+              'static int show_vfsstat(struct seq_file *m, struct vfsmount *mnt)',
+          ]
+          if MARK in s:
+              print('已存在前缀过滤代码，跳过')
+          else:
+              hit = 0
+              for sig in FUNCS:
+                  a = sig + '\n{\n'
+                  if a in s:
+                      s = s.replace(a, a + CALL, 1)
+                      hit += 1
+                      print('已插入 ' + sig.split('(')[0].split()[-1])
+              if hit == 0:
+                  print('未找到任何 show_* 锚点（SUSFS 未打？）')
+              if 'linux/oplus_mem_zone.h' not in s:
+                  s = s.replace('#include <linux/fs_struct.h>',
+                                '#include <linux/fs_struct.h>\n#include <linux/oplus_mem_zone.h>', 1)
+              open(p, 'w', encoding='utf-8').write(s)
+          PYPFX
+          grep -c 'hide-mount-prefix' "$F" | sed 's/^/  前缀过滤点数量: /'
+          grep -q 'linux/oplus_mem_zone.h' "$F" && echo "  头文件已包含" || echo "  ! 缺头文件包含"
+
+
+      - name: 应用 hide_modules 补丁
+        if: inputs.susfs_enable
+        run: |
+          echo "内建 hide_modules：把指定模块从 /proc/modules 与 /proc/kallsyms 抹掉…"
+          cd kernel_workspace/common
+          # susfs 主补丁那步带 || true，可能静默失败，先确认它真的落地
+          [ -f fs/susfs.c ] || { echo "susfs 主补丁未应用：fs/susfs.c 不存在"; exit 1; }
+          grep -q susfs fs/Makefile || { echo "susfs 主补丁未应用：fs/Makefile 无 susfs 目标"; exit 1; }
+
+          BASE="https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/susfs_hide_modules"
+          # 加 ?v=时间戳 绕过 raw.githubusercontent 的 CDN 缓存（约 5 分钟），
+          # 否则刚推送的补丁可能仍拿到旧版本，表现为 git apply 报 corrupt patch
+          wget -q "$BASE/0001-susfs-hide-modules.patch?v=$(date +%s)" -O ../hide_modules.patch || { echo "拉取补丁失败"; exit 1; }
+          echo "补丁大小: $(wc -c < ../hide_modules.patch) 字节"
+
+          # 补丁自带两个新文件（fs/oplus_mem_zone.c、include/linux/oplus_mem_zone.h）
+          if git apply --whitespace=nowarn ../hide_modules.patch; then
+            echo "补丁应用：git apply"
+          else
+            echo "git apply 失败，回退 patch"
+            patch -p1 -F 3 < ../hide_modules.patch || { echo "hide_modules 补丁打不上"; exit 1; }
+          fi
+
+          grep -q "oplus_mem_zone.o"           fs/Makefile             || { echo "fs/Makefile 未改动"; exit 1; }
+          grep -q "susfs_hide_module_name"       kernel/module/procfs.c  || { echo "kernel/module/procfs.c 未改动"; exit 1; }
+          grep -q "susfs_hide_module_symbol"     kernel/kallsyms.c       || { echo "kernel/kallsyms.c 未改动"; exit 1; }
+          grep -q "qpace_drv"                    fs/oplus_mem_zone.c || { echo "名单里没有 qpace_drv"; exit 1; }
+          echo "hide_modules 补丁应用完成（名单：qpace_drv / qpace_zram）"
+
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
         if: inputs.lz4_enable
         run: |
@@ -342,6 +488,8 @@ jobs:
           echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SUS_PATH=y" >> ./common/arch/arm64/configs/gki_defconfig
+          # 2.4.0 的两个过滤特性默认没开，我们的节点通过 papp/sallow 走它们
+          echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -349,6 +497,8 @@ jobs:
           echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> ./common/arch/arm64/configs/gki_defconfig
+          # 诊断构建：临时打开 SUSFS 内核日志，用于定位 papp 解析失败的原因
+          # 定位完成后务必改回 =n（日志会留下痕迹）
           echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -365,6 +515,9 @@ jobs:
           # 添加对 Mountify (backslashxx/mountify) 模块的支持
           echo "CONFIG_TMPFS_XATTR=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_TMPFS_POSIX_ACL=y" >> ./common/arch/arm64/configs/gki_defconfig
+          # 注意：不要关闭 CONFIG_MODULE_SIG。
+          # 实测关闭后 struct module 布局变化，与厂商预编译 DLKM 的 ABI 不兼容，
+          # 表现为相机异常、电量显示 0、无法充电。taint 的 E 位就让它留着。
           if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
             echo "CONFIG_ZSMALLOC=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_CRYPTO_LZ4HC=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -597,6 +750,17 @@ jobs:
           export FAKETIME="@2025-05-25 13:00:00"
           echo "FAKESTAT=$FAKESTAT" >> $GITHUB_ENV
           echo "FAKETIME=$FAKETIME" >> $GITHUB_ENV
+          # 固定内核编译时间，让 uname -v / compile.h 显示为指定时间
+          export KBUILD_BUILD_VERSION=1
+          export KBUILD_BUILD_TIMESTAMP="Fri Dec  5 02:05:55 UTC 2025"
+          export KBUILD_BUILD_USER="build"
+          export KBUILD_BUILD_HOST="github-actions"
+          export SOURCE_DATE_EPOCH=$(date -u -d "$KBUILD_BUILD_TIMESTAMP" +%s)
+          echo "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION" >> $GITHUB_ENV
+          echo "KBUILD_BUILD_TIMESTAMP=$KBUILD_BUILD_TIMESTAMP" >> $GITHUB_ENV
+          echo "KBUILD_BUILD_USER=$KBUILD_BUILD_USER" >> $GITHUB_ENV
+          echo "KBUILD_BUILD_HOST=$KBUILD_BUILD_HOST" >> $GITHUB_ENV
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> $GITHUB_ENV
           SO_DIR=$(pwd)
           export PRELOAD_LIBS="$SO_DIR/libfakestat.so $SO_DIR/libfaketimeMT.so"
           export REAL_CLANG_PATH="$WORKDIR/kernel_workspace/clang19/bin/clang"
