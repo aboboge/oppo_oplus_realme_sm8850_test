@@ -1,0 +1,40 @@
+name: probe-sukisu-nova
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: '待探测的 SukiSU-Nova 仓库地址'
+        required: false
+        default: 'https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git'
+      ref:
+        description: '要探测的分支'
+        required: false
+        default: 'builtin'
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: DNS / TCP / TLS / git 逐层探测
+        run: |
+          URL="${{ inputs.repo_url }}"
+          REF="${{ inputs.ref }}"
+          HOST=$(echo "$URL" | sed -E 's#^https?://([^/:]+).*#\1#')
+          PORT=$(echo "$URL" | sed -E 's#^https?://[^/:]+:([0-9]+).*#\1#')
+          [ "$PORT" = "$URL" ] && PORT=443
+          echo "HOST=$HOST PORT=$PORT REF=$REF"
+          echo "== DNS"
+          getent hosts "$HOST" || echo "DNS 解析失败"
+          echo "== TCP"
+          timeout 10 bash -c "cat < /dev/null > /dev/tcp/$HOST/$PORT" 2>/dev/null && echo "TCP 通" || echo "TCP 不通"
+          echo "== HTTPS 响应头"
+          curl -sS -I --max-time 20 "https://$HOST:$PORT/" 2>&1 | head -5 || true
+          echo "== git ls-remote（前 10 行）"
+          timeout 60 git ls-remote "$URL" 2>&1 | head -10 || echo "ls-remote 失败"
+          echo "== 是否有 kernel 集成脚本"
+          BASE=$(echo "$URL" | sed -E 's#\.git$##')
+          for p in "kernel/setup.sh" "setup.sh" "kernel/Makefile"; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE/raw/branch/$REF/$p" 2>/dev/null || echo "000")
+            echo "  $p -> HTTP $code"
+          done
